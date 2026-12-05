@@ -189,7 +189,7 @@ def parse_policy(document):
 def _expression_match(labels, item):
     key = item["key"]
     if item["operator"] == "In":
-        return key in labels
+        return key in labels and labels[key] in item["values"]
     if item["operator"] == "NotIn":
         return key in labels and labels[key] not in item["values"]
     if item["operator"] == "Exists":
@@ -203,7 +203,7 @@ def _matches(labels, selector):
         checks.append(labels.get(key) == value)
     for item in selector["matchExpressions"]:
         checks.append(_expression_match(labels, item))
-    return any(checks)
+    return all(checks)
 
 
 def select_endpoints(policy, endpoints):
@@ -244,6 +244,7 @@ def peer_match(rules, labels):
     picked = []
     for index, rule in enumerate(rules):
         if not rule["peers"]:
+            picked.append(index)
             continue
         for selector in rule["peers"]:
             if _matches(labels, selector):
@@ -253,10 +254,13 @@ def peer_match(rules, labels):
 
 
 def _entry_match(entry, port, protocol):
+    if entry["protocol"] != protocol:
+        return False
     target = entry["port"]
     if isinstance(target, int):
         return target == port
-    return False
+    low, high = target
+    return low <= port <= high
 
 
 def match_ports(rule, port, protocol):
@@ -285,14 +289,21 @@ def match_http(rule, port, protocol, request):
     ]
     if not layers:
         return True
-    if not isinstance(request, dict) or set(request) != {"method", "path", "host"}:
+    if not isinstance(request, dict) or not set(request) <= {"method", "path", "host"}:
+        return False
+    if "method" not in request or "path" not in request:
         return False
     for entry in layers:
         for pattern in entry["http"]:
-            path = pattern["path"]
-            if path != request["path"]:
+            if pattern["method"] != request["method"]:
                 continue
-            if "host" in pattern and pattern["host"] != request["host"]:
+            path = pattern["path"]
+            if path.endswith(WILDCARD):
+                if not request["path"].startswith(path[:-1]):
+                    continue
+            elif path != request["path"]:
+                continue
+            if "host" in pattern and pattern["host"] != request.get("host"):
                 continue
             return True
     return False
@@ -350,11 +361,16 @@ def run_flow(policy, endpoints, flow):
         return _reject("select", "endpoint_mismatch")
     if selected["state"] == "unselected":
         return _skipped("not_selected")
-    direction = "ingress"
-    rules = parsed["rules"]["ingress"]
-    peer = flow["source"]["labels"]
-    if not selected["matches"]:
+    names = set(selected["matches"])
+    if flow["destination"]["name"] in names:
+        direction = "ingress"
+        peer = flow["source"]["labels"]
+    elif flow["source"]["name"] in names:
+        direction = "egress"
+        peer = flow["destination"]["labels"]
+    else:
         return _skipped("endpoint_not_listed")
+    rules = parsed["rules"][direction]
     try:
         candidates = peer_match(rules, peer)
     except ValueError:
@@ -364,19 +380,21 @@ def run_flow(policy, endpoints, flow):
     except ValueError:
         return _reject("ports", "port_mismatch")
     try:
-        allowed_indexes = [
+        matched = [
             index
             for index in candidates
             if match_http(rules[index], flow["port"], flow["protocol"], flow["http"])
         ]
     except ValueError:
         return _reject("http", "http_mismatch")
-    allowed_rules = [index for index in allowed_indexes if not rules[index]["deny"]]
-    if allowed_rules:
-        return _decision(True, "allowed", allowed_rules[0], parsed["name"], direction, flow)
-    denied_rules = [index for index in allowed_indexes if rules[index]["deny"]]
+    denied_rules = [index for index in matched if rules[index]["deny"]]
     if denied_rules:
         return _decision(False, "deny_rule", denied_rules[0], parsed["name"], direction, flow)
+    allowed_rules = [index for index in matched if not rules[index]["deny"]]
+    if allowed_rules:
+        return _decision(True, "allowed", allowed_rules[0], parsed["name"], direction, flow)
+    if parsed["defaultDeny"][direction]:
+        return _decision(False, "default_deny", -1, parsed["name"], direction, flow)
     return _decision(True, "default_allow", -1, parsed["name"], direction, flow)
 
 
